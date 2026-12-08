@@ -1,0 +1,10 @@
+[package]
+name = "aahud-shim"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "aahud"
+crate-type = ["cdylib"]
+test = false
