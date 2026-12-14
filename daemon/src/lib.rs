@@ -89,14 +89,16 @@ pub fn icon(event: u32, side: u32, angle: i32, number: i32) -> u32 {
 
 /// Roundabout exit: one of 12 sections of 30 degrees counted in the driving direction, 6 =
 /// straight on. Right-hand traffic codes 37..48, left-hand traffic 49, 60..50.
+/// Like the navigation app, exit n is taken as n quarter turns (a four-arm roundabout); the exit
+/// angle is used only when the phone sends no exit number.
 // ponytail: left-hand traffic is taken from turn side "left" (the entry turn of a clockwise
 // roundabout) and the exit angle as degrees from the entry in the driving direction; both are
 // unverified against a phone. Swap here if a HUD car shows mirrored arrows.
 fn roundabout(left_hand: bool, angle: i32, number: i32) -> u32 {
-    let s = if (0..360).contains(&angle) {
+    let s = if number > 0 {
+        (number as u32).saturating_mul(3).min(11)
+    } else if (0..360).contains(&angle) {
         ((angle + 15) / 30 % 12) as u32
-    } else if number > 0 {
-        (number as u32).saturating_mul(3).min(11) // exit n as n quarter turns
     } else {
         6
     };
@@ -116,23 +118,30 @@ pub struct Dist {
     pub unit: u8,
 }
 
-/// HUD distance from the phone's display distance and unit (the phone already rounds it the way
-/// it shows it), and whether the unit is imperial. Unknown unit: metres from the raw distance.
-pub fn dist(metres: u32, display_e3: u32, unit: u32) -> (Dist, bool) {
-    let tenths = |e3: u64| (e3 + 50) / 100;
-    let d = |value: u64, unit| Dist {
-        value: value.min(u16::MAX as u64) as u16,
+/// Whether a phone display unit (0..7, see `Nav::Distance`) is imperial.
+pub fn imperial(unit: u32) -> bool {
+    matches!(unit, 4..=7)
+}
+
+/// HUD distance, rounded the way the navigation app rounds it: 10 m / 10 ft steps up close,
+/// tenths of km / mi further out.
+pub fn dist(metres: f64, imperial: bool) -> Dist {
+    let d = |value: f64, unit| Dist {
+        value: value.clamp(0.0, u16::MAX as f64) as u16,
         unit,
     };
-    match unit {
-        1 => (d(tenths(display_e3 as u64), 1), false),
-        2 | 3 => (d(tenths(display_e3 as u64), 3), false),
-        4 | 5 => (d(tenths(display_e3 as u64), 2), true),
-        6 => (d(tenths(display_e3 as u64), 5), true),
-        7 => (d(tenths(display_e3 as u64 * 3), 5), true), // yards as feet
-        _ if metres < 1000 => (d((metres as u64 + 5) / 10 * 100, 1), false),
-        _ => (d((metres as u64 + 50) / 100, 3), false),
+    let metres = metres.max(0.0);
+    if imperial {
+        let ft = metres / 0.3048;
+        if ft < 1000.0 {
+            return d((ft / 10.0).round() * 100.0, 5);
+        }
+        return d(((metres / 1609.344).min(6553.0) * 10.0).round(), 2);
     }
+    if metres < 1000.0 {
+        return d((metres / 10.0).round() * 100.0, 1);
+    }
+    d(((metres / 1000.0).min(6553.0) * 10.0).round(), 3)
 }
 
 /// The first `n` characters of `s`.
@@ -178,11 +187,12 @@ impl State {
             }
             Nav::Distance {
                 metres,
-                display_e3,
+                display_e3: _,
                 unit,
             } => {
                 self.active = true;
-                (self.shown.dist, self.shown.imperial) = dist(metres, display_e3, unit);
+                self.shown.imperial = imperial(unit);
+                self.shown.dist = dist(metres as f64, self.shown.imperial);
             }
         }
     }
@@ -333,6 +343,14 @@ pub fn street_msg(serial: u32, street: &str, sync: u8) -> Vec<u8> {
     .bytes()
 }
 
+/// No lane guidance: eight empty lanes. Sent with the first frame after connecting, like the
+/// navigation app does, so lanes left on the HUD by another source are cleared.
+pub fn no_lanes_msg(serial: u32) -> Vec<u8> {
+    let mut m = Msg::call(serial, NAVI, NAVI_PATH, NAVI, "SetRecommLaneReq", "(ay)", 1);
+    m.structure().u32(8).b.extend_from_slice(&[0; 8]);
+    m.bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,74 +378,29 @@ mod tests {
     }
 
     #[test]
-    fn roundabouts_use_angle_then_exit_number() {
-        assert_eq!(icon(11, 2, 90, -1), 40); // right-hand traffic, quarter turn: section 3
-        assert_eq!(icon(13, 2, 180, 2), 43); // angle wins over the exit number
-        assert_eq!(icon(12, 2, 359, -1), 37); // full circle rounds to section 0
-        assert_eq!(icon(13, 2, -1, 1), 40); // exit 1 = a quarter turn
+    fn roundabouts_use_exit_number_then_angle() {
+        assert_eq!(icon(13, 2, -1, 1), 40); // exit 1 = a quarter turn: section 3
+        assert_eq!(icon(13, 2, 90, 2), 43); // the exit number wins over the angle
         assert_eq!(icon(13, 2, -1, 9), 48); // capped at section 11
+        assert_eq!(icon(11, 2, 90, -1), 40); // no number: angle, quarter turn
+        assert_eq!(icon(12, 2, 359, 0), 37); // full circle rounds to section 0
         assert_eq!(icon(13, 2, -1, -1), 43); // nothing known: straight on
-        assert_eq!(icon(13, 1, 90, -1), 58); // left-hand traffic: 61 - 3
+        assert_eq!(icon(13, 1, -1, 1), 58); // left-hand traffic: 61 - 3
         assert_eq!(icon(13, 1, 0, -1), 49);
         assert_eq!(icon(13, 1, -1, 4), 50);
     }
 
+    // the same cases as the navigation app's HUD check
     #[test]
-    fn distances_follow_the_phone_unit() {
-        assert_eq!(
-            dist(304, 300_000, 1),
-            (
-                Dist {
-                    value: 3000,
-                    unit: 1
-                },
-                false
-            )
-        );
-        assert_eq!(dist(1449, 1_400, 3), (Dist { value: 14, unit: 3 }, false));
-        assert_eq!(
-            dist(12_000, 12_000, 2),
-            (
-                Dist {
-                    value: 120,
-                    unit: 3
-                },
-                false
-            )
-        );
-        assert_eq!(dist(3219, 2_000, 5), (Dist { value: 20, unit: 2 }, true));
-        assert_eq!(
-            dist(100, 330_000, 6),
-            (
-                Dist {
-                    value: 3300,
-                    unit: 5
-                },
-                true
-            )
-        );
-        assert_eq!(
-            dist(91, 100_000, 7),
-            (
-                Dist {
-                    value: 3000,
-                    unit: 5
-                },
-                true
-            )
-        );
-        assert_eq!(
-            dist(304, 0, 0),
-            (
-                Dist {
-                    value: 3000,
-                    unit: 1
-                },
-                false
-            )
-        );
-        assert_eq!(dist(1449, 0, 0), (Dist { value: 14, unit: 3 }, false));
-        assert_eq!(dist(0, u32::MAX, 1).0.value, u16::MAX);
+    fn distances_round_like_the_navigation_app() {
+        let d = |value, unit| Dist { value, unit };
+        assert_eq!(dist(304.0, false), d(3000, 1)); // 300 m
+        assert_eq!(dist(1449.0, false), d(14, 3)); // 1.4 km
+        assert_eq!(dist(100.0, true), d(3300, 5)); // 330 ft
+        assert_eq!(dist(3218.7, true), d(20, 2)); // 2.0 mi
+        assert_eq!(dist(-5.0, false), d(0, 1));
+        assert_eq!(dist(1e12, false), d(65530, 3));
+        assert!(!imperial(1) && !imperial(3) && imperial(4) && imperial(7) && !imperial(0));
     }
 
     #[test]
@@ -517,6 +490,8 @@ mod tests {
             &m[m.len() - 12..],
             b"\x03\0\0\0\xb8\x0b\x01\0\xff\xff\x02\0"
         );
+        let l = no_lanes_msg(4);
+        assert_eq!(&l[l.len() - 12..], b"\x08\0\0\0\0\0\0\0\0\0\0\0");
         let s = street_msg(3, "Main St", 1);
         assert_eq!(&s[s.len() - 13..], b"\x07\0\0\0Main St\0\x01");
     }

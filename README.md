@@ -17,8 +17,10 @@ switches it off and registers no callback for it. The package changes three thin
 3. The daemon `bin/aa-hud` (a system manager process service) maps the phone's maneuver, side,
    roundabout exit, distance and road name to the HUD's maneuver codes and units, and sends them
    to `com.jci.vbs.navi` (`SetHUDDisplayMsgReq`, `SetHUD_Display_Msg2`) as one-way D-Bus calls on
-   the service bus. The shown maneuver is repeated every 0.5 s; the HUD is cleared at start, when
-   the phone ends guidance and after 60 s without navigation data.
+   the service bus. It drives the HUD the same way as the Revised navigation app: the same
+   distance rounding and roundabout sections, sends only on change, repeats the shown maneuver
+   every 0.5 s, and clears the lanes with the first frame. The HUD is cleared at start, when the
+   phone ends guidance and after 60 s without navigation data.
 
 The stock Android Auto receiver of this firmware carries no lane guidance, so no lanes are shown.
 
@@ -51,5 +53,9 @@ Releases: a `dev/v<version>` tag on `develop` or a `v<version>` tag on `main` bu
 ## Requirements
 
 - Firmware 74.00.324A.
-- Revised Store 0.13.12 or later (allows the `jciAAPA` preload).
+- Revised Store 1.14.0 or later (allows the `jciAAPA` preload).
 - A HUD with its navigation display enabled in the vehicle settings.
+
+## License
+
+PolyForm Shield 1.0.0, see [`LICENSE`](LICENSE).

@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::time::{Duration, Instant};
 
-use aa_hud::{decode, display_msg, street_msg, Guidance, Msg, State};
+use aa_hud::{decode, display_msg, no_lanes_msg, street_msg, Guidance, Msg, State};
 
 const BRIDGE: &[u8] = b"cmu-re-aa-hud";
 const BUS: &str = "/tmp/dbus_service_socket";
@@ -61,6 +61,10 @@ impl Link {
     fn send(&mut self, g: &Guidance, street: bool) {
         let m = display_msg(self.next(), g, self.sync);
         let mut ok = self.write(&m);
+        if ok && self.sent.is_none() {
+            let m = no_lanes_msg(self.next());
+            ok = self.write(&m);
+        }
         if ok && g.icon != 0 && street {
             let m = street_msg(self.next(), &g.street, self.sync);
             ok = self.write(&m);
