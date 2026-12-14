@@ -1,0 +1,1 @@
+{"ops": [{"set": {"xpath": "//subscription_list/navigation/subscribe", "value": "TRUE"}}, {"insert": {"xpath": "//subscription_list/navigation/subscribe", "position": "after", "node": "<cluster_type>ENUM</cluster_type>"}}]}

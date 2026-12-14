@@ -1,0 +1,67 @@
+{
+  "formatVersion": 1,
+  "name": "cmu-re-aa-hud",
+  "version": "0.0.0",
+  "author": "CMU-Revised",
+  "targetCMU": "74.00.324A",
+  "category": "System mods",
+  "description": "Android Auto turn-by-turn guidance (Google Maps, Waze) on the head-up display.",
+  "minDaemon": "0.1.0",
+  "depends": "",
+  "conflicts": "",
+  "restart": true,
+  "files": [
+    {
+      "live": "bin/aa-hud",
+      "payload": "payload/bin/aa-hud",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "new",
+      "apply": "whole-file"
+    },
+    {
+      "live": "lib/libaahud.so",
+      "payload": "payload/lib/libaahud.so",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "new",
+      "apply": "whole-file"
+    },
+    {
+      "live": "/etc/aap_system_attributes.xml",
+      "payload": "payload/aap_system_attributes.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "Android Auto receives the phone's turn-by-turn data only when navigation status is subscribed, as maneuver codes (ENUM) instead of images"
+    },
+    {
+      "live": "/etc/aap_system_attributes_UCP.xml",
+      "payload": "payload/aap_system_attributes_UCP.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "Android Auto receives the phone's turn-by-turn data only when navigation status is subscribed, as maneuver codes (ENUM) instead of images"
+    },
+    {
+      "live": "/jci/sm/sm.conf",
+      "payload": "payload/sm.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "system manager loads the navigation bridge into the Android Auto service and supervises the aa-hud daemon"
+    },
+    {
+      "live": "/jci/sm/sm_WCP.conf",
+      "payload": "payload/sm_WCP.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "system manager loads the navigation bridge into the Android Auto service and supervises the aa-hud daemon"
+    }
+  ]
+}
