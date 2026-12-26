@@ -8,7 +8,7 @@
   "description": "Android Auto turn-by-turn guidance (Google Maps, Waze) on the head-up display.",
   "minDaemon": "0.1.0",
   "depends": "",
-  "conflicts": "",
+  "conflicts": "cmu-re-boot-order (= 1.6.3)",
   "restart": true,
   "files": [
     {

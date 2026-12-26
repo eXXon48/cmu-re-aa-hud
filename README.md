@@ -13,7 +13,10 @@ switches it off and registers no callback for it. The package changes three thin
 2. The stock `jciAAPA` service preloads `lib/libaahud.so` (an `<environ_var>` in the system manager
    configuration). The library fills the empty navigation slot of the callback list passed to
    `aap_create_session` and forwards each navigation message, without blocking, as a datagram to
-   the daemon. Nothing else in that process changes.
+   the daemon. It also reports a session request lost during start-up (262) as "not responding"
+   (260), at most twice, so the stock service repeats it. `cmu-re-boot-order` does the same, and the
+   system manager loads only one of the two libraries: that of the package installed last. Version
+   1.6.3 of that package does not count the attempts made here, so the two do not install together.
 3. The daemon `bin/aa-hud` (a system manager process service) maps the phone's maneuver, side,
    roundabout exit, distance and road name to the HUD's maneuver codes and units, and sends them
    to `com.jci.vbs.navi` (`SetHUDDisplayMsgReq`, `SetHUD_Display_Msg2`) as one-way D-Bus calls on

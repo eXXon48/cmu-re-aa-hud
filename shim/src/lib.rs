@@ -4,7 +4,11 @@
 //! navigation callback of the callback list empty, so the phone's turn data is dropped. This
 //! library defines `aap_create_session`, fills that one slot and calls the real function.
 //! The callback copies each navigation message and sends it as one datagram to the `aa-hud`
-//! daemon, without blocking. Nothing else in the process changes.
+//! daemon, without blocking.
+//!
+//! It also lets the service repeat a session request lost during start-up (see `retry`).
+//! `cmu-re-boot-order` preloads a library for that too, but the system manager keeps only one
+//! `LD_PRELOAD` value per service, so the retry must work whichever library is loaded.
 //!
 //! The library runs inside a stock process whose failure resets the head unit, so it must never
 //! panic, block or allocate: every buffer is fixed, every pointer is checked, every error is
@@ -54,6 +58,25 @@ type CreateSession = unsafe extern "C" fn(usize, usize, *const usize, usize) -> 
 
 static FD: AtomicI32 = AtomicI32::new(-1);
 static REAL: AtomicUsize = AtomicUsize::new(0);
+static ATTEMPTS: AtomicI32 = AtomicI32::new(0);
+
+/// Results of `aap_create_session`: the request got no answer; the receiver is not responding.
+const NO_RESPONSE: usize = 262;
+const NOT_RESPONDING: usize = 260;
+/// A failed attempt takes 6 s and the service manager resets the unit when the service does not
+/// answer for 30 s: three attempts (20 s) stay below that.
+const RETRIES: i32 = 2;
+
+/// Reports a lost request as "not responding", the code the stock retry loop repeats, at most
+/// `RETRIES` times. Every other result passes through.
+fn retry(rc: usize) -> usize {
+    let n = ATTEMPTS.load(Ordering::Relaxed);
+    if rc != NO_RESPONSE || n >= RETRIES {
+        return rc;
+    }
+    ATTEMPTS.store(n + 1, Ordering::Relaxed);
+    NOT_RESPONDING
+}
 
 /// The real `aap_create_session`. The library that defines it is loaded by `dlopen` as a
 /// dependency of the stock service, outside the global scope, so `RTLD_NEXT` cannot find it;
@@ -74,8 +97,8 @@ unsafe fn real() -> Option<CreateSession> {
     Some(core::mem::transmute::<usize, CreateSession>(f))
 }
 
-/// Opens the session with the navigation callback added when the slot is empty. Arguments and
-/// result pass through unchanged: config path, flags, callback list, session handle out.
+/// Opens the session with the navigation callback added when the slot is empty. Other arguments
+/// pass through unchanged: config path, flags, callback list, session handle out.
 ///
 /// # Safety
 /// Called by the stock service with the arguments of the real function.
@@ -90,7 +113,7 @@ pub unsafe extern "C" fn aap_create_session(
         return usize::MAX; // no real function: the session fails as it would without this library
     };
     if cbs.is_null() || *cbs.add(NAV_SLOT) != 0 {
-        return real(cfg, flags, cbs, out);
+        return retry(real(cfg, flags, cbs, out));
     }
     if FD.load(Ordering::Relaxed) < 0 {
         FD.store(
@@ -105,7 +128,7 @@ pub unsafe extern "C" fn aap_create_session(
     let mut list = [0usize; CALLBACKS];
     core::ptr::copy_nonoverlapping(cbs, list.as_mut_ptr(), CALLBACKS);
     list[NAV_SLOT] = on_nav as *const () as usize;
-    real(cfg, flags, list.as_ptr(), out)
+    retry(real(cfg, flags, list.as_ptr(), out))
 }
 
 /// Navigation callback: forwards the nine words, pointers zeroed, then the road name of a
