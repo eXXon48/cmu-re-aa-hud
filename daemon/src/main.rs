@@ -2,24 +2,23 @@
 //!
 //! Receives the navigation messages the bridge in the stock Android Auto service forwards, and
 //! sends the maneuver, distance and street to the vehicle bus service as one-way D-Bus calls.
-//! Clears the HUD at start, when the phone ends guidance, and when the phone goes quiet.
+//! Clears the HUD at start, when the phone ends guidance, and when the car drives on without news
+//! from the phone.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::time::{Duration, Instant};
 
-use aa_hud::{decode, display_msg, no_lanes_msg, street_msg, Guidance, Msg, State};
+use aa_hud::{
+    decode, display_msg, next_speed, no_lanes_msg, street_msg, Guidance, Msg, State, SPEED_MATCH,
+};
 
 const BRIDGE: &[u8] = b"cmu-re-aa-hud";
 const BUS: &str = "/tmp/dbus_service_socket";
 /// The shown maneuver and street are repeated this often while guidance is on.
 const REPEAT: Duration = Duration::from_millis(500);
-/// No message from the phone for this long: the session ended without saying so, clear the HUD.
-// ponytail: a timeout, not a session-end event; the phone may also go quiet while the car
-// stands still, which blanks the HUD until its next update.
-const QUIET: Duration = Duration::from_secs(60);
 /// A missing bus is retried this often.
 const RETRY: Duration = Duration::from_secs(10);
 
@@ -27,6 +26,8 @@ const RETRY: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Link {
     bus: Option<UnixStream>,
+    /// Bytes read from the bus and not parsed yet.
+    inbox: Vec<u8>,
     last_try: Option<Instant>,
     serial: u32,
     sync: u8,
@@ -92,17 +93,10 @@ impl Link {
             Ok(s) => {
                 self.bus = Some(s);
                 self.serial = 0;
-                let hello = Msg::call(
-                    self.next(),
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                    "Hello",
-                    "",
-                    0,
-                )
-                .bytes();
-                self.write(&hello)
+                self.inbox.clear();
+                let hello = self.bus_call("Hello", "").bytes();
+                let add = self.bus_call("AddMatch", "s").str(SPEED_MATCH).bytes();
+                self.write(&hello) && self.write(&add)
             }
             Err(e) => {
                 eprintln!("aa-hud: bus {BUS}: {e}");
@@ -111,13 +105,46 @@ impl Link {
         }
     }
 
-    /// Writes one message, draining replies first. A failed write drops the connection.
+    /// A call to the bus daemon itself.
+    fn bus_call(&mut self, member: &str, sig: &str) -> Msg {
+        Msg::call(
+            self.next(),
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            member,
+            sig,
+            0,
+        )
+    }
+
+    /// The newest vehicle speed that came in since the last call. A closed connection is dropped.
+    fn speed(&mut self) -> Option<u32> {
+        let mut chunk = [0u8; 4096];
+        while let Some(s) = self.bus.as_mut() {
+            match s.read(&mut chunk) {
+                Ok(n) if n > 0 => self.inbox.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                _ => {
+                    eprintln!("aa-hud: bus closed, reconnecting");
+                    self.bus = None;
+                    self.sent = None;
+                }
+            }
+        }
+        let mut speed = None;
+        while let Some((n, v)) = next_speed(&self.inbox) {
+            speed = v.or(speed);
+            self.inbox.drain(..n);
+        }
+        speed
+    }
+
+    /// Writes one message. A failed write drops the connection.
     fn write(&mut self, m: &[u8]) -> bool {
         let Some(s) = self.bus.as_mut() else {
             return false;
         };
-        let mut sink = [0u8; 512];
-        while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
         if s.write_all(m).is_ok() {
             return true;
         }
@@ -151,17 +178,18 @@ fn main() -> std::io::Result<()> {
     let sock = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(BRIDGE)?)?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))?;
     let (mut state, mut link) = (State::default(), Link::default());
-    let mut heard = Instant::now();
+    let mut last = Instant::now();
     let mut buf = [0u8; 512];
     loop {
-        if let Ok(n) = sock.recv(&mut buf) {
-            if let Some(m) = decode(&buf[..n]) {
-                state.apply(m);
-                heard = Instant::now();
-            }
+        let got = sock.recv(&mut buf);
+        let now = Instant::now();
+        if let Some(v) = link.speed() {
+            state.age.speed(v);
         }
-        if state.active && heard.elapsed() >= QUIET {
-            state.apply(aa_hud::Nav::Status(2));
+        state.age.tick(now - last);
+        last = now;
+        if let Some(m) = got.ok().and_then(|n| decode(&buf[..n])) {
+            state.apply(m);
         }
         link.update(&state.want());
         link.refresh();

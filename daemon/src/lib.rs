@@ -5,6 +5,8 @@
 //! maneuver code, a distance and a street name, sent to the vehicle bus service
 //! `com.jci.vbs.navi` as one-way D-Bus calls.
 
+use std::time::Duration;
+
 /// Speed limit value for "no limit shown". Android Auto sends none.
 pub const NO_LIMIT: u16 = 0xFFFF;
 /// The HUD shows at most this many characters of the street name.
@@ -158,11 +160,72 @@ pub struct Guidance {
     pub street: String,
 }
 
+/// A speed older than this no longer counts.
+const SPEED_VALID: Duration = Duration::from_secs(2);
+/// Longest silence of the phone while the speed is known. Covers a phone that left without
+/// saying so while the car stands.
+const QUIET_STANDING: Duration = Duration::from_secs(300);
+/// Longest silence of the phone while the speed is not known.
+const QUIET_NO_SPEED: Duration = Duration::from_secs(60);
+
+/// How old the phone's last guidance is. A phone is rightly silent while the car stands still, so
+/// the distance driven since its last message counts first, and time only as a backstop.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Age {
+    /// Metres driven since the phone's last guidance.
+    driven: f64,
+    quiet: Duration,
+    /// Metres per second.
+    speed: Option<f64>,
+    speed_age: Duration,
+}
+
+impl Age {
+    /// The phone sent guidance.
+    pub fn reset(&mut self) {
+        self.driven = 0.0;
+        self.quiet = Duration::ZERO;
+    }
+
+    /// Vehicle speed as `CarSpeedResp` carries it: 10000 + km/h * 100. An implausible value
+    /// (over 400 km/h) counts as unknown.
+    pub fn speed(&mut self, raw: u32) {
+        self.speed = (raw <= 50_000).then(|| raw.saturating_sub(10_000) as f64 / 360.0);
+        self.speed_age = Duration::ZERO;
+    }
+
+    /// `dt` has passed.
+    pub fn tick(&mut self, dt: Duration) {
+        self.quiet += dt;
+        self.speed_age += dt;
+        if self.speed_age > SPEED_VALID {
+            self.speed = None;
+        }
+        self.driven += self.speed.unwrap_or(0.0) * dt.as_secs_f64();
+    }
+
+    /// Whether guidance to a maneuver `metres` away is too old to show. The phone sends far
+    /// distances in coarse steps (up to a mile), so the allowance grows with the distance.
+    // ponytail: 100 m + half the distance, at most 2 km, is chosen from the display steps, not
+    // measured. If the HUD blinks during a normal drive, log the gaps between the phone's messages.
+    pub fn stale(&self, metres: u32) -> bool {
+        let limit = match self.speed {
+            Some(_) => QUIET_STANDING,
+            None => QUIET_NO_SPEED,
+        };
+        self.quiet >= limit || self.driven > (100.0 + metres as f64 / 2.0).min(2000.0)
+    }
+}
+
 /// Guidance state built from the phone's messages.
 #[derive(Debug, Default)]
 pub struct State {
     pub active: bool,
     pub shown: Guidance,
+    /// Metres to the maneuver in the phone's last distance message.
+    metres: u32,
+    /// Age of the last next-turn or distance message.
+    pub age: Age,
 }
 
 impl State {
@@ -170,7 +233,8 @@ impl State {
         match m {
             Nav::Status(s) => {
                 self.active = s == 1;
-                if !self.active {
+                // a start after a silence is a new route: the old maneuver must not come back
+                if !self.active || self.age.stale(self.metres) {
                     self.shown = Guidance::default();
                 }
             }
@@ -182,6 +246,7 @@ impl State {
                 number,
             } => {
                 self.active = true;
+                self.age.reset();
                 self.shown.icon = icon(event, side, angle, number);
                 self.shown.street = clip(road.trim(), STREET_MAX).to_string();
             }
@@ -191,15 +256,17 @@ impl State {
                 unit,
             } => {
                 self.active = true;
+                self.age.reset();
+                self.metres = metres;
                 self.shown.imperial = imperial(unit);
                 self.shown.dist = dist(metres as f64, self.shown.imperial);
             }
         }
     }
 
-    /// What to send: the guidance while a turn is known, else an empty HUD.
+    /// What to send: the guidance while a turn is known and not too old, else an empty HUD.
     pub fn want(&self) -> Guidance {
-        if self.active && self.shown.icon != 0 {
+        if self.active && self.shown.icon != 0 && !self.age.stale(self.metres) {
             self.shown.clone()
         } else {
             Guidance::default()
@@ -351,6 +418,37 @@ pub fn no_lanes_msg(serial: u32) -> Vec<u8> {
     m.bytes()
 }
 
+/// Match rule for the vehicle speed signal on the service bus, about ten a second.
+pub const SPEED_MATCH: &str = "type='signal',interface='com.jci.vbs.bcm',member='CarSpeedResp'";
+
+/// One message from the front of a D-Bus byte stream: its length, and the speed when it is a
+/// speed signal. `None` until the whole message is in `b`. `SPEED_MATCH` is the only match rule,
+/// so a signal with a four-byte body is the speed (`NameAcquired` carries a string).
+pub fn next_speed(b: &[u8]) -> Option<(usize, Option<u32>)> {
+    const MAX: usize = 1 << 20;
+    let u32_at = |o: usize| {
+        b.get(o..o + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if *b.first()? != b'l' {
+        return Some((b.len(), None)); // not a message start: drop what was read
+    }
+    let (len, fields) = (u32_at(4)? as usize, u32_at(12)? as usize);
+    if len > MAX || fields > MAX {
+        return Some((b.len(), None)); // implausible length: drop what was read
+    }
+    let body = 16 + fields.next_multiple_of(8);
+    if b.len() < body + len {
+        return None;
+    }
+    let speed = if b[1] == 4 && len == 4 {
+        u32_at(body)
+    } else {
+        None
+    };
+    Some((body + len, speed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +567,135 @@ mod tests {
         );
         s.apply(Nav::Status(2));
         assert_eq!(s.want(), Guidance::default());
+    }
+
+    fn distance(metres: u32) -> Nav {
+        Nav::Distance {
+            metres,
+            display_e3: metres * 1000,
+            unit: 1,
+        }
+    }
+
+    fn guided(metres: u32) -> State {
+        let mut s = State::default();
+        s.apply(Nav::Turn {
+            road: "Main St".into(),
+            side: 2,
+            event: 4,
+            angle: -1,
+            number: -1,
+        });
+        s.apply(distance(metres));
+        s
+    }
+
+    /// Lets `secs` pass in steps of 0.1 s, with a speed in km/h ten times a second, or none.
+    fn drive(s: &mut State, secs: f64, kmh: Option<u32>) {
+        for _ in 0..(secs * 10.0).round() as u32 {
+            if let Some(v) = kmh {
+                s.age.speed(10_000 + v * 100);
+            }
+            s.age.tick(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn guidance_is_cleared_after_driving_on_without_news() {
+        let mut s = guided(300);
+        drive(&mut s, 17.5, Some(50)); // 243 m of the allowed 250
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 1.0, Some(50));
+        assert_eq!(s.want(), Guidance::default());
+        s.apply(distance(40)); // the phone is back: the same maneuver again
+        assert_eq!((s.want().icon, s.want().dist.value), (3, 400));
+    }
+
+    #[test]
+    fn the_allowance_grows_with_the_distance_up_to_a_limit() {
+        for (metres, allowed) in [(0, 100), (200, 200), (1600, 900), (45_000, 2000)] {
+            let mut s = guided(metres);
+            drive(&mut s, (allowed - 5) as f64 / 10.0, Some(36)); // 10 m/s
+            assert_eq!(s.want().icon, 3, "{metres} m away, {allowed} m allowed");
+            drive(&mut s, 1.0, Some(36));
+            assert_eq!(s.want().icon, 0, "{metres} m away, {allowed} m allowed");
+        }
+    }
+
+    #[test]
+    fn guidance_stays_while_the_car_stands() {
+        let mut s = guided(300);
+        drive(&mut s, 290.0, Some(0)); // a long red light
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 11.0, Some(0)); // a phone that left without saying so
+        assert_eq!(s.want(), Guidance::default());
+    }
+
+    #[test]
+    fn without_a_speed_time_decides() {
+        let mut s = guided(300);
+        drive(&mut s, 59.0, None);
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 1.1, None);
+        assert_eq!(s.want(), Guidance::default());
+
+        let mut s = guided(300);
+        drive(&mut s, 1.0, Some(130));
+        drive(&mut s, 30.0, None); // the last speed counts for 2 s, not for 30
+        assert_eq!(s.want().icon, 3);
+        s.age.speed(65_535); // implausible: not a speed
+        drive(&mut s, 5.0, None);
+        assert_eq!(s.want().icon, 3);
+    }
+
+    #[test]
+    fn a_start_after_a_silence_forgets_the_old_maneuver() {
+        let mut s = guided(300);
+        s.apply(Nav::Status(1)); // repeated during guidance: nothing changes
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 30.0, Some(50));
+        s.apply(Nav::Status(1));
+        s.apply(distance(500));
+        assert_eq!(s.want(), Guidance::default());
+    }
+
+    #[test]
+    fn speeds_are_read_from_the_stream() {
+        let signal = |body: &dyn Fn(&mut Msg)| {
+            let mut m = Msg::call(
+                5,
+                ":1.9",
+                "/com/jci/vbs/bcm",
+                "com.jci.vbs.bcm",
+                "CarSpeedResp",
+                "u",
+                1,
+            );
+            body(&mut m);
+            let mut b = m.bytes();
+            b[1] = 4;
+            b
+        };
+        let speed = signal(&|m| {
+            m.u32(15_000);
+        });
+        assert_eq!(next_speed(&speed), Some((speed.len(), Some(15_000))));
+        let name = signal(&|m| {
+            m.str(":1.42");
+        });
+        assert_eq!(next_speed(&name), Some((name.len(), None)));
+        let mut reply = speed.clone();
+        reply[1] = 2; // a reply with the same body is not the signal
+        assert_eq!(next_speed(&reply), Some((reply.len(), None)));
+        let two = [name.clone(), speed.clone()].concat();
+        assert_eq!(next_speed(&two), Some((name.len(), None)));
+        assert_eq!(next_speed(&speed[..speed.len() - 1]), None);
+        assert_eq!(next_speed(&speed[..10]), None);
+        assert_eq!(next_speed(b"xyz"), Some((3, None)));
+        let mut long = speed.clone();
+        long[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(next_speed(&long), Some((long.len(), None)));
+        assert_eq!(next_speed(&[]), None);
     }
 
     #[test]
