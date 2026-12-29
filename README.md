@@ -23,12 +23,22 @@ switches it off and registers no callback for it. The package changes three thin
    the service bus. It drives the HUD the same way as the Revised navigation app: the same
    distance rounding and roundabout sections, sends only on change, repeats the shown maneuver
    every 0.5 s, and clears the lanes with the first frame. The HUD is cleared at start, when the
-   phone ends guidance and after 60 s without navigation data.
+   phone ends guidance and when the car drives on without news from the phone (see below).
 
 The stock Android Auto receiver of this firmware carries no lane guidance, so no lanes are shown.
 
 Protocol references: research-vault `6-vehicle/Android Auto Navigation Status` and
 `6-vehicle/Head-Up Display (HUD)`.
+
+## Old guidance
+
+The phone sends nothing while the car stands still, so silence alone does not make guidance old. The
+daemon listens to the vehicle speed (`CarSpeedResp` on the service bus) and adds up the distance
+driven since the phone's last next-turn or distance message. The HUD is cleared when that distance is more than 100 m plus
+half the distance to the maneuver (at most 2 km). The next such message shows the maneuver again.
+
+Time is the backstop: 5 minutes without news while the speed is known, 60 s while it is not. The
+allowance is chosen from the steps in which phones show distances, not measured on a drive.
 
 ## Layout
 
